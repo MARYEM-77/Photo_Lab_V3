@@ -1,0 +1,72 @@
+name: Photo Lab AWS
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: photolab-aws-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: python -m pip install -r app/requirements-dev.txt
+      - run: python -m pytest -q
+        working-directory: app
+  deploy:
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: lab-aws
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+      GROUP_ID: ${{ vars.GROUP_ID }}
+      STACK_NAME: ${{ vars.STACK_NAME }}
+      PHOTO_BUCKET: ${{ vars.PHOTO_BUCKET }}
+      PHOTO_TABLE: ${{ vars.PHOTO_TABLE }}
+      RUNTIME_ROLE_ARN: ${{ vars.RUNTIME_ROLE_ARN }}
+      BEDROCK_MODEL_ID: ${{ vars.BEDROCK_MODEL_ID }}
+      LAB_ACCESS_TOKEN: ${{ secrets.LAB_ACCESS_TOKEN }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Build and publish immutable image
+        shell: bash
+        run: |
+          set -euo pipefail
+          registry="$(aws ecr describe-repositories --repository-names "$ECR_REPOSITORY" --query 'repositories[0].repositoryUri' --output text)"
+          host="${registry%%/*}"
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$host"
+          if aws ecr describe-images --repository-name "$ECR_REPOSITORY" --image-ids imageTag="$GITHUB_SHA" >/dev/null 2>&1; then
+            echo "Reusing the image already published for this commit."
+          else
+            docker buildx build --platform linux/amd64 --provenance=false --load -f app/Dockerfile.aws -t "$registry:$GITHUB_SHA" app
+            docker push "$registry:$GITHUB_SHA"
+          fi
+          digest="$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" --image-ids imageTag="$GITHUB_SHA" --query 'imageDetails[0].imageDigest' --output text)"
+          echo "IMAGE_URI=$registry@$digest" >> "$GITHUB_ENV"
+      - name: Provision or update a separate v3 function
+        run: python tools/deploy_aws.py
+      - name: Wait for function update, then smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          aws lambda wait function-active-v2 --function-name "photolab-v3-$GROUP_ID"
+          export APP_URL="$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" --query 'Stacks[0].Outputs[?OutputKey==`Url`].OutputValue | [0]' --output text)"
+          python tools/smoke.py
